@@ -7,7 +7,7 @@ import logging
 from collections.abc import Callable, Iterator
 from importlib.metadata import version
 from pathlib import Path
-from typing import Any, Self
+from typing import Any, Concatenate, Self
 
 import ibis
 import numpy as np
@@ -25,13 +25,42 @@ _MEMTABLE_VIEWS_SQL = (
 )
 
 
-def _releases_memtables[**P, R](method: Callable[P, R]) -> Callable[P, R]:
-    """Run an `IMDB` method inside `IMDB._releasing_memtables`."""
+def _releases_memtables[**P, R](
+    method: Callable[Concatenate["IMDB", P], R],
+) -> Callable[Concatenate["IMDB", P], R]:
+    """Run an `IMDB` method inside `IMDB._releasing_memtables`.
+
+    Parameters
+    ----------
+    method : Callable
+        The `IMDB` method to wrap.
+
+    Returns
+    -------
+    Callable
+        The wrapped method.
+    """
 
     @functools.wraps(method)
-    def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
-        with args[0]._releasing_memtables():  # type: ignore[attr-defined]
-            return method(*args, **kwargs)
+    def wrapper(self: "IMDB", *args: P.args, **kwargs: P.kwargs) -> R:
+        """Call `method` inside `self._releasing_memtables`.
+
+        Parameters
+        ----------
+        self : IMDB
+            The database the method is bound to.
+        *args : P.args
+            Positional arguments for `method`.
+        **kwargs : P.kwargs
+            Keyword arguments for `method`.
+
+        Returns
+        -------
+        R
+            The result of `method`.
+        """
+        with self._releasing_memtables():
+            return method(self, *args, **kwargs)
 
     return wrapper
 
