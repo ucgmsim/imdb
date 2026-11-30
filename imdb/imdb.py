@@ -1,10 +1,13 @@
 """Read and write intensity measure databases (IMDBs)."""
 
+import contextlib
 import datetime
+import functools
 import logging
+from collections.abc import Callable, Iterator
 from importlib.metadata import version
 from pathlib import Path
-from typing import Any, Self
+from typing import Any, Concatenate, Self
 
 import ibis
 import numpy as np
@@ -15,6 +18,51 @@ from ibis.backends.duckdb import Backend as DuckDBBackend
 from imdb import schema
 
 logger = logging.getLogger(__name__)
+
+_MEMTABLE_VIEWS_SQL = (
+    "SELECT view_name FROM duckdb_views() "
+    "WHERE temporary AND view_name LIKE 'ibis_pandas_memtable_%'"
+)
+
+
+def _releases_memtables[**P, R](
+    method: Callable[Concatenate["IMDB", P], R],
+) -> Callable[Concatenate["IMDB", P], R]:
+    """Run an `IMDB` method inside `IMDB._releasing_memtables`.
+
+    Parameters
+    ----------
+    method : Callable
+        The `IMDB` method to wrap.
+
+    Returns
+    -------
+    Callable
+        The wrapped method.
+    """
+
+    @functools.wraps(method)
+    def wrapper(self: "IMDB", *args: P.args, **kwargs: P.kwargs) -> R:
+        """Call `method` inside `self._releasing_memtables`.
+
+        Parameters
+        ----------
+        self : IMDB
+            The database the method is bound to.
+        *args : P.args
+            Positional arguments for `method`.
+        **kwargs : P.kwargs
+            Keyword arguments for `method`.
+
+        Returns
+        -------
+        R
+            The result of `method`.
+        """
+        with self._releasing_memtables():
+            return method(self, *args, **kwargs)
+
+    return wrapper
 
 
 class IMDB:
@@ -240,6 +288,26 @@ class IMDB:
         """The columns `table` has in this database (older schema versions lack some)."""
         return list(self.con.table(table).columns)
 
+    @contextlib.contextmanager
+    def _releasing_memtables(self) -> Iterator[None]:
+        """Drop the in-memory tables ibis registers while the block runs.
+
+        ibis registers every inserted DataFrame, and every `ibis.memtable`, with
+        DuckDB as a temporary view backed by an Arrow table, and releases them
+        only at interpreter exit. Unregister those created inside the block, so
+        a long-lived connection does not hold every DataFrame it has written or
+        filtered by; views that existed on entry (e.g. a caller's) are kept.
+        """
+        raw = self.con.con
+        before = {name for (name,) in raw.execute(_MEMTABLE_VIEWS_SQL).fetchall()}
+        try:
+            yield
+        finally:
+            for (name,) in raw.execute(_MEMTABLE_VIEWS_SQL).fetchall():
+                if name not in before:
+                    raw.unregister(name)
+
+    @_releases_memtables
     def add_events(self, df: pd.DataFrame) -> None:
         """Insert new events.
 
@@ -252,6 +320,7 @@ class IMDB:
         df["event_int_id"] = self._next_ids("events", "event_int_id", len(df))
         self.con.insert("events", df)
 
+    @_releases_memtables
     def add_realisations(self, df: pd.DataFrame) -> None:
         """Insert new realisations.
 
@@ -268,6 +337,7 @@ class IMDB:
         df["rel_int_id"] = self._next_ids("realisations", "rel_int_id", len(df))
         self.con.insert("realisations", df)
 
+    @_releases_memtables
     def add_sites(self, df: pd.DataFrame) -> None:
         """Insert new sites.
 
@@ -280,6 +350,7 @@ class IMDB:
         df["site_int_id"] = self._next_ids("sites", "site_int_id", len(df))
         self.con.insert("sites", df)
 
+    @_releases_memtables
     def add_site_event(self, df: pd.DataFrame) -> None:
         """Insert new site-event distance rows.
 
@@ -322,6 +393,7 @@ class IMDB:
 
         self.con.insert("site_event", df)
 
+    @_releases_memtables
     def add_records(
         self,
         df: pd.DataFrame,
@@ -518,6 +590,7 @@ class IMDB:
         df = self.con.table(table).to_pandas().sort_values(index_col)
         return df[value_col].to_numpy(dtype=float)
 
+    @_releases_memtables
     def _ims_by_record(
         self, table: str, column: str, record_int_ids: np.ndarray, width: int
     ) -> tuple[np.ndarray | None, np.ndarray, np.ndarray]:
@@ -842,6 +915,7 @@ class IMDB:
             t = t.filter(t.rrup <= max_rrup)
         return t.drop("site_int_id", "event_int_id").to_pandas()
 
+    @_releases_memtables
     def get_records(
         self,
         event_ids: list[str] | None = None,
@@ -934,6 +1008,7 @@ class IMDB:
             "gmm_key",
         )
 
+    @_releases_memtables
     def get_psa(
         self,
         periods: list[float] | None = None,
@@ -979,6 +1054,7 @@ class IMDB:
             .set_index("record_int_id")
         )
 
+    @_releases_memtables
     def get_fas(
         self,
         frequencies: list[float] | None = None,
@@ -1026,6 +1102,7 @@ class IMDB:
             .set_index("record_int_id")
         )
 
+    @_releases_memtables
     def get_scalars(
         self, ims: list[str] | None = None, sigma: bool = False, **filters: Any
     ) -> pd.DataFrame:

@@ -621,3 +621,51 @@ def test_add_records_accepts_all_nan_gmm_key(db):
 
     with pytest.raises(ValueError, match="already exist"):
         db.add_records(df)
+
+
+def _n_memtables(db):
+    return db.con.con.execute(
+        "SELECT count(*) FROM duckdb_views() "
+        "WHERE temporary AND view_name LIKE 'ibis_pandas_memtable_%'"
+    ).fetchone()[0]
+
+
+def test_writes_and_reads_release_their_memtables(db):
+    # ibis registers every inserted DataFrame and every ibis.memtable as a
+    # temporary DuckDB view it only drops at interpreter exit (issue #25).
+    before = _n_memtables(db)
+    db.add_events(pd.DataFrame({"event_id": ["eventC"]}))
+    db.add_realisations(
+        pd.DataFrame({"rel_id": ["eventC_rel0"], "event_id": ["eventC"]})
+    )
+    db.add_sites(pd.DataFrame({"site_id": ["siteD"], "lat": [-43.8], "lon": [172.0]}))
+    db.add_site_event(pd.DataFrame({"site_id": ["siteD"], "event_id": ["eventC"]}))
+    db.add_records(
+        pd.DataFrame(
+            {
+                "rel_id": "eventC_rel0",
+                "site_id": ["siteD"],
+                "component": "000",
+                "kind": "simulated",
+                "PGA": 1.0,
+            }
+        ),
+        pSA=np.ones((1, len(PERIODS))),
+        FAS=np.ones((1, len(FREQUENCIES))),
+    )
+    ids = db.get_records().index[:3].tolist()
+    db.get_records(record_int_ids=ids)
+    db.get_psa(record_int_ids=ids)
+    db.get_fas(record_int_ids=ids)
+    db.get_scalars(record_int_ids=ids)
+    db._ims_by_record("psa_ims", "pSA", np.array(ids), len(PERIODS))
+    assert _n_memtables(db) == before
+
+
+def test_releasing_memtables_keeps_callers_own(db):
+    mine = ibis.memtable({"x": [1, 2]})
+    db.con.execute(mine)
+    n = _n_memtables(db)
+    db.add_events(pd.DataFrame({"event_id": ["eventC"]}))
+    assert _n_memtables(db) == n
+    assert db.con.execute(mine)["x"].tolist() == [1, 2]
