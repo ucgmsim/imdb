@@ -579,7 +579,19 @@ class IMDB:
         old_list = "[" + ",".join(str(i) for i in old_index) + "]::INTEGER[]"
 
         def remap(column: str) -> str:
-            """SQL moving one FAS list column onto the union grid."""
+            """
+            SQL moving one FAS list column onto the union grid.
+
+            Parameters
+            ----------
+            column : str
+                Name of the FAS list column.
+
+            Returns
+            -------
+            str
+                SQL expression for the remapped list.
+            """
             return (
                 f"CASE WHEN {column} IS NULL THEN NULL ELSE list_transform({old_list}, "
                 f"j -> CASE WHEN j > 0 THEN {column}[j] ELSE 'nan'::FLOAT END) END"
