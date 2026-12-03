@@ -16,6 +16,38 @@ from imdb import schema
 
 logger = logging.getLogger(__name__)
 
+#: Relative tolerance for two frequencies to count as the same grid point
+FREQUENCY_RTOL = 1e-6
+
+
+def _match_grid(values: np.ndarray, grid: np.ndarray) -> np.ndarray:
+    """Find each value's position on a grid, within `FREQUENCY_RTOL`.
+
+    Parameters
+    ----------
+    values : np.ndarray
+        Values to look up.
+    grid : np.ndarray
+        Grid to look them up on, in any order.
+
+    Returns
+    -------
+    np.ndarray
+        0-based grid position of each value, -1 where it isn't on the grid.
+    """
+    values = np.asarray(values, dtype=float)
+    positions = np.full(len(values), -1, dtype=int)
+    if not len(grid) or not len(values):
+        return positions
+    order = np.argsort(grid)
+    sorted_grid = np.asarray(grid, dtype=float)[order]
+    right = np.clip(np.searchsorted(sorted_grid, values), 0, len(grid) - 1)
+    left = np.clip(right - 1, 0, len(grid) - 1)
+    for candidate in (left, right):
+        close = np.isclose(sorted_grid[candidate], values, rtol=FREQUENCY_RTOL, atol=0)
+        positions = np.where((positions < 0) & close, order[candidate], positions)
+    return positions
+
 
 class IMDB:
     """A DuckDB-backed intensity measure database.
@@ -518,6 +550,81 @@ class IMDB:
         df = self.con.table(table).to_pandas().sort_values(index_col)
         return df[value_col].to_numpy(dtype=float)
 
+    def _extend_frequencies(self, frequencies: np.ndarray) -> np.ndarray:
+        """Add any missing frequencies to the grid, moving stored FAS onto the new grid.
+
+        The grid becomes the sorted union of the current grid and `frequencies`.
+        Stored `FAS`/`FAS_sigma` arrays get NaN at the added frequencies.
+
+        Parameters
+        ----------
+        frequencies : np.ndarray
+            Frequencies, in Hz, that need a place on the grid.
+
+        Returns
+        -------
+        np.ndarray
+            0-based position of each of `frequencies` on the (possibly extended) grid.
+        """
+        current = self._grid("frequencies", "freq_index", "frequency")
+        positions = _match_grid(frequencies, current)
+        added = frequencies[positions < 0]
+        if not added.size:
+            return positions
+
+        union = np.sort(np.concatenate([current, added]))
+        # 1-based old index of each union frequency, 0 where it is new
+        old_index = np.zeros(len(union), dtype=int)
+        old_index[_match_grid(current, union)] = np.arange(1, len(current) + 1)
+        old_list = "[" + ",".join(str(i) for i in old_index) + "]::INTEGER[]"
+
+        def remap(column: str) -> str:
+            """
+            SQL moving one FAS list column onto the union grid.
+
+            Parameters
+            ----------
+            column : str
+                Name of the FAS list column.
+
+            Returns
+            -------
+            str
+                SQL expression for the remapped list.
+            """
+            return (
+                f"CASE WHEN {column} IS NULL THEN NULL ELSE list_transform({old_list}, "
+                f"j -> CASE WHEN j > 0 THEN {column}[j] ELSE 'nan'::FLOAT END) END"
+            )
+
+        self.con.raw_sql("BEGIN TRANSACTION")
+        try:
+            self.con.raw_sql(
+                f"UPDATE fas_ims SET FAS = {remap('FAS')}, FAS_sigma = {remap('FAS_sigma')}"
+            )
+            self.con.raw_sql("DELETE FROM frequencies")
+            self.con.insert(
+                "frequencies",
+                pd.DataFrame(
+                    {"freq_index": range(1, len(union) + 1), "frequency": union}
+                ),
+            )
+            self.con.raw_sql(
+                "UPDATE db_meta SET value = ? WHERE key = 'n_frequencies'",
+                parameters=[str(len(union))],
+            )
+            self.con.raw_sql("COMMIT")
+        except Exception:
+            self.con.raw_sql("ROLLBACK")
+            raise
+        logger.info(
+            "extended the frequency grid of %s from %d to %d frequencies",
+            self.path,
+            len(current),
+            len(union),
+        )
+        return _match_grid(frequencies, union)
+
     def _ims_by_record(
         self, table: str, column: str, record_int_ids: np.ndarray, width: int
     ) -> tuple[np.ndarray | None, np.ndarray, np.ndarray]:
@@ -573,8 +680,10 @@ class IMDB:
         Sites are matched by `site_id`: new sites are added, and existing ones take
         `other`'s values where `other` has them. A NULL in `other` keeps this database's
         value, since a shared site is referenced by other events here too. Both databases
-        must share the same period (and frequency) grids, and `other`'s components must
-        all be in this database.
+        must share the same period grid, and `other`'s components must all be in this
+        database. Frequency grids may differ: this grid grows to the union of both, so
+        merged (and replaced) events keep all their FAS values, with NaN at frequencies
+        an event doesn't have.
 
         Not atomic as a whole (`add_records` commits its own transaction), so merge into a
         copy of the target and swap it in once `validate` passes.
@@ -595,21 +704,14 @@ class IMDB:
         Raises
         ------
         ValueError
-            If the grids or components don't match, or an event already exists here and
+            If the period grids or components don't match, or an event already exists here and
             `replace` is False.
         """
-        # The IM arrays are indexed by the grids, so they must match exactly
+        # pSA arrays are indexed by the period grid, so it must match exactly
         periods = other._grid("periods", "period_index", "period")
         if not np.array_equal(periods, self._grid("periods", "period_index", "period")):
             raise ValueError(
                 "period grids differ, can't merge pSA between these databases"
-            )
-        frequencies = other._grid("frequencies", "freq_index", "frequency")
-        if len(frequencies) and not np.array_equal(
-            frequencies, self._grid("frequencies", "freq_index", "frequency")
-        ):
-            raise ValueError(
-                "frequency grids differ, can't merge FAS between these databases"
             )
         unknown = set(other.db_meta["components"].split(",")) - set(
             self.db_meta["components"].split(",")
@@ -622,6 +724,13 @@ class IMDB:
         existing = sorted(set(event_ids) & set(self.get_events().index))
         if existing and not replace:
             raise ValueError(f"events already in this database: {existing}")
+
+        # FAS grids may differ (e.g. cut at each run's Nyquist frequency): extend this
+        # grid to hold all of `other`'s frequencies, so merged events keep every value
+        frequencies = other._grid("frequencies", "freq_index", "frequency")
+        freq_positions = self._extend_frequencies(frequencies)
+        n_frequencies = int(self.db_meta["n_frequencies"])
+
         for event_id in existing:
             self.delete_event(event_id)
 
@@ -674,6 +783,14 @@ class IMDB:
         fas, fas_sigma, has_fas_sigma = other._ims_by_record(
             "fas_ims", "FAS", record_int_ids, len(frequencies)
         )
+        if fas is not None:
+            # Place `other`'s FAS on this grid, NaN where it has no value
+            on_grid = np.full((len(record_int_ids), n_frequencies), np.nan)
+            on_grid[:, freq_positions] = fas
+            fas = on_grid
+            on_grid = np.full((len(record_int_ids), n_frequencies), np.nan)
+            on_grid[:, freq_positions] = fas_sigma
+            fas_sigma = on_grid
 
         # Insert records in groups that share which IM rows they have, so each copy
         # matches its source exactly: no empty scalars rows, no sigma on simulated records
