@@ -244,18 +244,6 @@ def test_merge_copies_mixed_kinds_exactly(tmp_path):
         )
 
 
-def test_merge_rejects_different_frequency_grid(db, tmp_path):
-    """FAS arrays can't be merged across different frequency grids."""
-    src = IMDB.create(
-        tmp_path / "src.duckdb",
-        periods=PERIODS,
-        frequencies=[2.0, 4.0],
-        components=COMPONENTS,
-    )
-    with src, pytest.raises(ValueError, match="frequency grids differ"):
-        db.merge_from(src)
-
-
 def test_merge_event_without_records(db, tmp_path):
     """An event with realisations and site distances but no records still merges."""
     src = IMDB.create(
@@ -286,3 +274,120 @@ def test_merge_event_without_records(db, tmp_path):
     assert db.get_records(event_ids=["eventC"]).empty
     assert len(db.get_records()) == n_records
     assert db.validate() == []
+
+
+def _fas_event_db(path, event_id, frequencies, value):
+    """A database holding one simulated event with FAS on `frequencies`."""
+    db = IMDB.create(
+        path, periods=PERIODS, frequencies=frequencies, components=COMPONENTS
+    )
+    db.add_events(pd.DataFrame({"event_id": [event_id]}))
+    db.add_realisations(pd.DataFrame({"rel_id": [event_id], "event_id": [event_id]}))
+    db.add_sites(pd.DataFrame({"site_id": ["s1"], "lat": [-43.0], "lon": [172.0]}))
+    db.add_records(
+        pd.DataFrame(
+            {
+                "rel_id": [event_id],
+                "site_id": ["s1"],
+                "component": [COMPONENTS[0]],
+                "kind": "simulated",
+            }
+        ),
+        pSA=np.full((1, len(PERIODS)), value),
+        FAS=np.array([value * np.asarray(frequencies, dtype=float)]),
+    )
+    return db
+
+
+def _event_fas(db, event_id):
+    """One event's FAS row as a `{frequency: value}` dict."""
+    fas = db.get_fas(event_ids=[event_id])
+    return {float(f): v for f, v in fas.iloc[0].items()}
+
+
+def test_merge_replace_with_wider_frequency_grid(tmp_path):
+    """Replacing an event from a run with a higher Nyquist keeps all its new frequencies."""
+    narrow = [1.0, 5.0, 10.0]
+    wide = [1.0, 5.0, 10.0, 20.0, 40.0]
+    with (
+        _fas_event_db(tmp_path / "target.duckdb", "ev1", narrow, 1.0) as target,
+        _fas_event_db(tmp_path / "other.duckdb", "ev2", narrow, 3.0) as other,
+        _fas_event_db(tmp_path / "update.duckdb", "ev1", wide, 2.0) as update,
+    ):
+        target.merge_from(other)
+        target.merge_from(update, replace=True)
+
+        assert target.validate() == []
+        assert target.db_meta["n_frequencies"] == str(len(wide))
+        assert _event_fas(target, "ev1") == pytest.approx({f: 2.0 * f for f in wide})
+        # Events from the old grid keep their values, NaN at the added frequencies
+        ev2 = _event_fas(target, "ev2")
+        assert [ev2[f] for f in narrow] == pytest.approx([3.0 * f for f in narrow])
+        assert np.isnan(ev2[20.0]) and np.isnan(ev2[40.0])
+
+
+def test_merge_narrower_and_interleaved_frequency_grids(tmp_path):
+    """A narrower or interleaved grid merges onto the sorted union of both grids."""
+    with (
+        _fas_event_db(
+            tmp_path / "target.duckdb", "ev1", [1.0, 5.0, 10.0], 1.0
+        ) as target,
+        _fas_event_db(tmp_path / "narrow.duckdb", "ev2", [1.0, 5.0], 2.0) as narrow,
+        _fas_event_db(tmp_path / "mid.duckdb", "ev3", [2.0, 10.0], 3.0) as mid,
+    ):
+        target.merge_from(narrow)
+        target.merge_from(mid)
+
+        assert target.validate() == []
+        grid = target._grid("frequencies", "freq_index", "frequency")
+        assert grid.tolist() == [1.0, 2.0, 5.0, 10.0]
+        ev1 = _event_fas(target, "ev1")
+        assert [ev1[f] for f in (1.0, 5.0, 10.0)] == pytest.approx([1.0, 5.0, 10.0])
+        assert np.isnan(ev1[2.0])
+        ev2 = _event_fas(target, "ev2")
+        assert np.isnan(ev2[10.0]) and ev2[5.0] == pytest.approx(10.0)
+        ev3 = _event_fas(target, "ev3")
+        assert ev3[2.0] == pytest.approx(6.0) and np.isnan(ev3[1.0])
+
+
+def test_merge_frequency_grid_float_noise(tmp_path):
+    """Frequencies equal within float noise match the existing grid points."""
+    noisy = [1.0 * (1 + 1e-9), 5.0, 10.0 * (1 - 1e-9)]
+    with (
+        _fas_event_db(
+            tmp_path / "target.duckdb", "ev1", [1.0, 5.0, 10.0], 1.0
+        ) as target,
+        _fas_event_db(tmp_path / "noisy.duckdb", "ev2", noisy, 2.0) as other,
+    ):
+        target.merge_from(other)
+
+        assert target.db_meta["n_frequencies"] == "3"
+        assert list(_event_fas(target, "ev2").values()) == pytest.approx(
+            [2.0, 10.0, 20.0]
+        )
+
+
+def test_merge_fas_into_empty_frequency_grid(tmp_path):
+    """FAS merges into a database created without frequencies."""
+    target = IMDB.create(
+        tmp_path / "target.duckdb", periods=PERIODS, components=COMPONENTS
+    )
+    with target, _fas_event_db(tmp_path / "src.duckdb", "ev1", [1.0, 5.0], 1.0) as src:
+        target.merge_from(src)
+
+        assert target.validate() == []
+        assert _event_fas(target, "ev1") == pytest.approx({1.0: 1.0, 5.0: 5.0})
+
+
+def test_merge_failure_leaves_frequency_grid(tmp_path):
+    """A merge refused for an existing event doesn't extend the grid."""
+    with (
+        _fas_event_db(tmp_path / "target.duckdb", "ev1", [1.0, 5.0], 1.0) as target,
+        _fas_event_db(
+            tmp_path / "update.duckdb", "ev1", [1.0, 5.0, 10.0], 2.0
+        ) as update,
+    ):
+        with pytest.raises(ValueError, match="already in this database"):
+            target.merge_from(update, replace=False)
+
+        assert target.db_meta["n_frequencies"] == "2"
