@@ -757,7 +757,13 @@ def load_realisation(row: ManifestRow, content: Content, grids: Grids) -> tuple[
             raise ValueError(f"realisation.json describes {name!r}, not event {row.event_id}")
         return realisation, read_ims(row.im_path, content, grids)
     except (KeyError, OSError, ValueError) as error:
-        raise type(error)(f"{row.label}: {error}") from error
+        message = f"{row.label}: {error}"
+        try:
+            labelled = type(error)(message)
+        except TypeError:  # e.g. JSONDecodeError, UnicodeDecodeError need more arguments
+            base = next(cls for cls in (KeyError, OSError, ValueError) if isinstance(error, cls))
+            labelled = base(message)
+        raise labelled from error
 
 
 # ---- 3. Building the rows ------------------------------------------------------------
