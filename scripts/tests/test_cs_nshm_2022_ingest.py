@@ -669,9 +669,11 @@ def _edit_json(path: Path, edit) -> None:
         (lambda c: c.h5("288271/R2").unlink(), FileNotFoundError, r"288271_R1 \(288271/R2\)"),
         (lambda c: _edit_json(c.realisation_json("3"), lambda r: r.update(seeds=c.realisation("161984/R3")["seeds"])),
          ValueError, "the same seeds as 3_R1"),
+        (lambda c: c.realisation_json("3").write_text("{ not json"), ValueError, r"3_R1 \(3\): Expecting"),
+        (lambda c: c.realisation_json("3").write_bytes(b"\xff\xfe{}"), ValueError, r"3_R1 \(3\): 'utf-8' codec"),
     ],
     ids=["nan", "site-mismatch", "pilot-site-mismatch", "distance-mismatch", "magnitude", "hypocentre",
-         "unknown-station", "no-h5", "same-seeds"],
+         "unknown-station", "no-h5", "same-seeds", "malformed-json", "not-utf8"],
 )  # fmt: skip
 def test_bad_input_stops_the_build(campaign: Campaign, corrupt, error, match):
     corrupt(campaign)
