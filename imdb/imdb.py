@@ -1,7 +1,9 @@
 """Read and write intensity measure databases (IMDBs)."""
 
+import contextlib
 import datetime
 import logging
+from collections.abc import Iterator
 from importlib.metadata import version
 from pathlib import Path
 from typing import Any, Self
@@ -15,6 +17,44 @@ from ibis.backends.duckdb import Backend as DuckDBBackend
 from imdb import schema
 
 logger = logging.getLogger(__name__)
+
+#: Relative tolerance for two frequencies to count as the same grid point
+FREQUENCY_RTOL = 1e-6
+
+
+def _match_grid(values: np.ndarray, grid: np.ndarray) -> np.ndarray:
+    """Find each value's position on a grid, within `FREQUENCY_RTOL`.
+
+    Parameters
+    ----------
+    values : np.ndarray
+        Values to look up.
+    grid : np.ndarray
+        Grid to look them up on, in any order.
+
+    Returns
+    -------
+    np.ndarray
+        0-based grid position of each value, -1 where it isn't on the grid.
+    """
+    values = np.asarray(values, dtype=float)
+    positions = np.full(len(values), -1, dtype=int)
+    if not len(grid) or not len(values):
+        return positions
+    order = np.argsort(grid)
+    sorted_grid = np.asarray(grid, dtype=float)[order]
+    right = np.clip(np.searchsorted(sorted_grid, values), 0, len(grid) - 1)
+    left = np.clip(right - 1, 0, len(grid) - 1)
+    for candidate in (left, right):
+        close = np.isclose(sorted_grid[candidate], values, rtol=FREQUENCY_RTOL, atol=0)
+        positions = np.where((positions < 0) & close, order[candidate], positions)
+    return positions
+
+
+_MEMTABLE_VIEWS_SQL = (
+    "SELECT view_name FROM duckdb_views() "
+    "WHERE temporary AND view_name LIKE 'ibis_pandas_memtable_%'"
+)
 
 
 class IMDB:
@@ -158,25 +198,25 @@ class IMDB:
             if statement.strip():
                 con.raw_sql(statement)
 
-        con.insert(
+        db._insert(
             "periods",
             pd.DataFrame(
                 {"period_index": range(1, len(periods) + 1), "period": periods}
             ),
         )
-        con.insert(
+        db._insert(
             "frequencies",
             pd.DataFrame(
                 {"freq_index": range(1, len(frequencies) + 1), "frequency": frequencies}
             ),
         )
-        con.insert(
+        db._insert(
             "im_units",
             pd.DataFrame(
                 {"im": schema.IM_UNITS.keys(), "unit": schema.IM_UNITS.values()}
             ),
         )
-        con.insert(
+        db._insert(
             "notes",
             pd.DataFrame({"topic": schema.NOTES.keys(), "note": schema.NOTES.values()}),
         )
@@ -190,7 +230,7 @@ class IMDB:
             "created_at": datetime.datetime.now(datetime.UTC).isoformat(),
             "imdb_version": version("ucgmsim-imdb"),
         }
-        con.insert(
+        db._insert(
             "db_meta", pd.DataFrame({"key": meta.keys(), "value": meta.values()})
         )
         return db
@@ -240,6 +280,39 @@ class IMDB:
         """The columns `table` has in this database (older schema versions lack some)."""
         return list(self.con.table(table).columns)
 
+    def _insert(self, table: str, df: pd.DataFrame) -> None:
+        """Append `df` to `table`, matching columns by name.
+
+        Registers `df` with DuckDB only for the insert. `ibis`'s `insert` leaves
+        its registration (and so `df`) alive until interpreter exit. DuckDB
+        replacement scans are not an option, as `ibis` disables them.
+        """
+        raw = self.con.con
+        raw.register("_imdb_insert", df)
+        try:
+            raw.execute(f"INSERT INTO {table} BY NAME SELECT * FROM _imdb_insert")
+        finally:
+            raw.unregister("_imdb_insert")
+
+    @contextlib.contextmanager
+    def _releasing_memtables(self) -> Iterator[None]:
+        """Drop the in-memory tables ibis registers while the block runs.
+
+        ibis registers every inserted DataFrame, and every `ibis.memtable`, with
+        DuckDB as a temporary view backed by an Arrow table, and releases them
+        only at interpreter exit. Unregister those created inside the block, so
+        a long-lived connection does not hold every DataFrame it has written or
+        filtered by; views that existed on entry (e.g. a caller's) are kept.
+        """
+        raw = self.con.con
+        before = {name for (name,) in raw.execute(_MEMTABLE_VIEWS_SQL).fetchall()}
+        try:
+            yield
+        finally:
+            for (name,) in raw.execute(_MEMTABLE_VIEWS_SQL).fetchall():
+                if name not in before:
+                    raw.unregister(name)
+
     def add_events(self, df: pd.DataFrame) -> None:
         """Insert new events.
 
@@ -250,7 +323,7 @@ class IMDB:
         """
         df = df.copy()
         df["event_int_id"] = self._next_ids("events", "event_int_id", len(df))
-        self.con.insert("events", df)
+        self._insert("events", df)
 
     def add_realisations(self, df: pd.DataFrame) -> None:
         """Insert new realisations.
@@ -266,7 +339,7 @@ class IMDB:
         df["event_int_id"] = event_int_id.loc[df["event_id"]].to_numpy()
         df = df.drop(columns="event_id")
         df["rel_int_id"] = self._next_ids("realisations", "rel_int_id", len(df))
-        self.con.insert("realisations", df)
+        self._insert("realisations", df)
 
     def add_sites(self, df: pd.DataFrame) -> None:
         """Insert new sites.
@@ -278,7 +351,7 @@ class IMDB:
         """
         df = df.copy()
         df["site_int_id"] = self._next_ids("sites", "site_int_id", len(df))
-        self.con.insert("sites", df)
+        self._insert("sites", df)
 
     def add_site_event(self, df: pd.DataFrame) -> None:
         """Insert new site-event distance rows.
@@ -320,7 +393,7 @@ class IMDB:
                 "database (same site_id and event_id)"
             )
 
-        self.con.insert("site_event", df)
+        self._insert("site_event", df)
 
     def add_records(
         self,
@@ -374,6 +447,9 @@ class IMDB:
             )
         if "gmm_key" not in df:
             df["gmm_key"] = None
+        # An all-missing gmm_key column has float dtype; normalise to object
+        # with None so it compares against the string column in the database.
+        df["gmm_key"] = df["gmm_key"].astype(object).where(df["gmm_key"].notna(), None)
 
         unknown = set(df["component"]) - set(self.db_meta["components"].split(","))
         if unknown:
@@ -439,7 +515,7 @@ class IMDB:
 
         self.con.raw_sql("BEGIN TRANSACTION")
         try:
-            self.con.insert(
+            self._insert(
                 "records",
                 df[
                     [
@@ -461,7 +537,7 @@ class IMDB:
                 psa_df["pSA_sigma"] = (
                     list(pSA_sigma[mask]) if pSA_sigma is not None else None
                 )
-                self.con.insert("psa_ims", psa_df)
+                self._insert("psa_ims", psa_df)
             if FAS is not None:
                 mask = ~np.isnan(FAS).all(axis=1)
                 fas_df = pd.DataFrame(
@@ -470,7 +546,7 @@ class IMDB:
                 fas_df["FAS_sigma"] = (
                     list(FAS_sigma[mask]) if FAS_sigma is not None else None
                 )
-                self.con.insert("fas_ims", fas_df)
+                self._insert("fas_ims", fas_df)
             scalar_cols = [c for c in schema.SCALAR_IMS if c in df]
             sigma_cols = [f"{c}_sigma" for c in scalar_cols if f"{c}_sigma" in df]
             if scalar_cols:
@@ -480,7 +556,7 @@ class IMDB:
                     scalars.loc[rotd, col] = None
                     if f"{col}_sigma" in scalars:
                         scalars.loc[rotd, f"{col}_sigma"] = None
-                self.con.insert("scalars_ims", scalars)
+                self._insert("scalars_ims", scalars)
         except Exception:
             self.con.raw_sql("ROLLBACK")
             raise
@@ -515,6 +591,81 @@ class IMDB:
         df = self.con.table(table).to_pandas().sort_values(index_col)
         return df[value_col].to_numpy(dtype=float)
 
+    def _extend_frequencies(self, frequencies: np.ndarray) -> np.ndarray:
+        """Add any missing frequencies to the grid, moving stored FAS onto the new grid.
+
+        The grid becomes the sorted union of the current grid and `frequencies`.
+        Stored `FAS`/`FAS_sigma` arrays get NaN at the added frequencies.
+
+        Parameters
+        ----------
+        frequencies : np.ndarray
+            Frequencies, in Hz, that need a place on the grid.
+
+        Returns
+        -------
+        np.ndarray
+            0-based position of each of `frequencies` on the (possibly extended) grid.
+        """
+        current = self._grid("frequencies", "freq_index", "frequency")
+        positions = _match_grid(frequencies, current)
+        added = frequencies[positions < 0]
+        if not added.size:
+            return positions
+
+        union = np.sort(np.concatenate([current, added]))
+        # 1-based old index of each union frequency, 0 where it is new
+        old_index = np.zeros(len(union), dtype=int)
+        old_index[_match_grid(current, union)] = np.arange(1, len(current) + 1)
+        old_list = "[" + ",".join(str(i) for i in old_index) + "]::INTEGER[]"
+
+        def remap(column: str) -> str:
+            """
+            SQL moving one FAS list column onto the union grid.
+
+            Parameters
+            ----------
+            column : str
+                Name of the FAS list column.
+
+            Returns
+            -------
+            str
+                SQL expression for the remapped list.
+            """
+            return (
+                f"CASE WHEN {column} IS NULL THEN NULL ELSE list_transform({old_list}, "
+                f"j -> CASE WHEN j > 0 THEN {column}[j] ELSE 'nan'::FLOAT END) END"
+            )
+
+        self.con.raw_sql("BEGIN TRANSACTION")
+        try:
+            self.con.raw_sql(
+                f"UPDATE fas_ims SET FAS = {remap('FAS')}, FAS_sigma = {remap('FAS_sigma')}"
+            )
+            self.con.raw_sql("DELETE FROM frequencies")
+            self._insert(
+                "frequencies",
+                pd.DataFrame(
+                    {"freq_index": range(1, len(union) + 1), "frequency": union}
+                ),
+            )
+            self.con.raw_sql(
+                "UPDATE db_meta SET value = ? WHERE key = 'n_frequencies'",
+                parameters=[str(len(union))],
+            )
+            self.con.raw_sql("COMMIT")
+        except Exception:
+            self.con.raw_sql("ROLLBACK")
+            raise
+        logger.info(
+            "extended the frequency grid of %s from %d to %d frequencies",
+            self.path,
+            len(current),
+            len(union),
+        )
+        return _match_grid(frequencies, union)
+
     def _ims_by_record(
         self, table: str, column: str, record_int_ids: np.ndarray, width: int
     ) -> tuple[np.ndarray | None, np.ndarray, np.ndarray]:
@@ -542,12 +693,15 @@ class IMDB:
         values = np.full((len(record_int_ids), width), np.nan)
         sigma = np.full((len(record_int_ids), width), np.nan)
         has_sigma = np.zeros(len(record_int_ids), dtype=bool)
-        rows = (
-            self.con.table(table)
-            .filter(_.record_int_id.isin(record_int_ids.tolist()))
-            .to_pandas()
-            .set_index("record_int_id")
-        )
+        with self._releasing_memtables():
+            rows = (
+                self.con.table(table)
+                .semi_join(
+                    ibis.memtable({"record_int_id": record_int_ids}), "record_int_id"
+                )
+                .to_pandas()
+                .set_index("record_int_id")
+            )
         if rows.empty:
             return None, sigma, has_sigma
         position = pd.Series(np.arange(len(record_int_ids)), index=record_int_ids)
@@ -568,8 +722,10 @@ class IMDB:
         Sites are matched by `site_id`: new sites are added, and existing ones take
         `other`'s values where `other` has them. A NULL in `other` keeps this database's
         value, since a shared site is referenced by other events here too. Both databases
-        must share the same period (and frequency) grids, and `other`'s components must
-        all be in this database.
+        must share the same period grid, and `other`'s components must all be in this
+        database. Frequency grids may differ: this grid grows to the union of both, so
+        merged (and replaced) events keep all their FAS values, with NaN at frequencies
+        an event doesn't have.
 
         Not atomic as a whole (`add_records` commits its own transaction), so merge into a
         copy of the target and swap it in once `validate` passes.
@@ -590,21 +746,14 @@ class IMDB:
         Raises
         ------
         ValueError
-            If the grids or components don't match, or an event already exists here and
+            If the period grids or components don't match, or an event already exists here and
             `replace` is False.
         """
-        # The IM arrays are indexed by the grids, so they must match exactly
+        # pSA arrays are indexed by the period grid, so it must match exactly
         periods = other._grid("periods", "period_index", "period")
         if not np.array_equal(periods, self._grid("periods", "period_index", "period")):
             raise ValueError(
                 "period grids differ, can't merge pSA between these databases"
-            )
-        frequencies = other._grid("frequencies", "freq_index", "frequency")
-        if len(frequencies) and not np.array_equal(
-            frequencies, self._grid("frequencies", "freq_index", "frequency")
-        ):
-            raise ValueError(
-                "frequency grids differ, can't merge FAS between these databases"
             )
         unknown = set(other.db_meta["components"].split(",")) - set(
             self.db_meta["components"].split(",")
@@ -617,6 +766,13 @@ class IMDB:
         existing = sorted(set(event_ids) & set(self.get_events().index))
         if existing and not replace:
             raise ValueError(f"events already in this database: {existing}")
+
+        # FAS grids may differ (e.g. cut at each run's Nyquist frequency): extend this
+        # grid to hold all of `other`'s frequencies, so merged events keep every value
+        frequencies = other._grid("frequencies", "freq_index", "frequency")
+        freq_positions = self._extend_frequencies(frequencies)
+        n_frequencies = int(self.db_meta["n_frequencies"])
+
         for event_id in existing:
             self.delete_event(event_id)
 
@@ -669,6 +825,14 @@ class IMDB:
         fas, fas_sigma, has_fas_sigma = other._ims_by_record(
             "fas_ims", "FAS", record_int_ids, len(frequencies)
         )
+        if fas is not None:
+            # Place `other`'s FAS on this grid, NaN where it has no value
+            on_grid = np.full((len(record_int_ids), n_frequencies), np.nan)
+            on_grid[:, freq_positions] = fas
+            fas = on_grid
+            on_grid = np.full((len(record_int_ids), n_frequencies), np.nan)
+            on_grid[:, freq_positions] = fas_sigma
+            fas_sigma = on_grid
 
         # Insert records in groups that share which IM rows they have, so each copy
         # matches its source exactly: no empty scalars rows, no sigma on simulated records
@@ -723,6 +887,38 @@ class IMDB:
             if n:
                 problems.append(f"records: {n} rows with an unknown {col}")
 
+        rel_events = self.con.table("realisations").select(
+            "rel_int_id", rel_event_int_id="event_int_id"
+        )
+        joined = records.join(rel_events, "rel_int_id")
+        n = (
+            joined.filter(joined.event_int_id != joined.rel_event_int_id)
+            .count()
+            .to_pandas()
+        )
+        if n:
+            problems.append(
+                f"records: {n} rows whose event_int_id disagrees with their realisation"
+            )
+
+        site_event = self.con.table("site_event")
+        for col in ("site_int_id", "event_int_id"):
+            n = site_event.filter(~site_event[col].isin(fks[col])).count().to_pandas()
+            if n:
+                problems.append(f"site_event: {n} rows with an unknown {col}")
+
+        n = (
+            site_event.group_by(["site_int_id", "event_int_id"])
+            .aggregate(n=site_event.count())
+            .filter(_.n > 1)
+            .count()
+            .to_pandas()
+        )
+        if n:
+            problems.append(
+                f"site_event: {n} duplicate (site_int_id, event_int_id) keys"
+            )
+
         for table in ("psa_ims", "fas_ims", "scalars_ims"):
             t = self.con.table(table)
             n = (
@@ -750,7 +946,11 @@ class IMDB:
         sigma_cols = [
             ("psa_ims", "pSA_sigma"),
             ("fas_ims", "FAS_sigma"),
-            *[("scalars_ims", f"{im}_sigma") for im in schema.SCALAR_IMS],
+            *[
+                ("scalars_ims", f"{im}_sigma")
+                for im in schema.SCALAR_IMS
+                if f"{im}_sigma" in self._columns("scalars_ims")
+            ],
         ]
         for table, col in sigma_cols:
             joined = self.con.table(table).join(kind_by_record, "record_int_id")
@@ -868,6 +1068,36 @@ class IMDB:
             Indexed by `record_int_id`, with `event_id`, `rel_id`, `site_id`,
             `component`, `kind` and `gmm_key` columns.
         """
+        with self._releasing_memtables():
+            return (
+                self._records(
+                    event_ids,
+                    rel_ids,
+                    site_ids,
+                    component,
+                    kind,
+                    gmm_key,
+                    record_int_ids,
+                )
+                .to_pandas()
+                .set_index("record_int_id")
+            )
+
+    def _records(
+        self,
+        event_ids: list[str] | None = None,
+        rel_ids: list[str] | None = None,
+        site_ids: list[str] | None = None,
+        component: str | None = None,
+        kind: str | None = None,
+        gmm_key: str | None = None,
+        record_int_ids: list[int] | None = None,
+    ) -> ibis.Table:
+        """The unexecuted `get_records` query, for the IM readers to semi-join against.
+
+        Keeping it lazy lets DuckDB do the filtering as a join, rather than
+        materialising every `record_int_id` into a (slow to compile) `IN` list.
+        """
         events = self.con.table("events").select("event_int_id", "event_id")
         realisations = self.con.table("realisations").select("rel_int_id", "rel_id")
         sites = self.con.table("sites").select("site_int_id", "site_id")
@@ -892,18 +1122,14 @@ class IMDB:
         if record_int_ids is not None:
             ids = ibis.memtable({"record_int_id": list(record_int_ids)})
             t = t.semi_join(ids, "record_int_id")
-        return (
-            t.select(
-                "record_int_id",
-                "event_id",
-                "rel_id",
-                "site_id",
-                "component",
-                "kind",
-                "gmm_key",
-            )
-            .to_pandas()
-            .set_index("record_int_id")
+        return t.select(
+            "record_int_id",
+            "event_id",
+            "rel_id",
+            "site_id",
+            "component",
+            "kind",
+            "gmm_key",
         )
 
     def get_psa(
@@ -934,21 +1160,23 @@ class IMDB:
         )
         if periods is None:
             periods = period_index.index.tolist()
-        record_int_ids = self.get_records(**filters).index.tolist()
-        t = self.con.table("psa_ims").filter(_.record_int_id.isin(record_int_ids))
-        cols = {str(p): t.pSA[int(period_index.loc[p]) - 1] for p in periods}
-        if sigma:
-            cols.update(
-                {
-                    f"{p}_sigma": t.pSA_sigma[int(period_index.loc[p]) - 1]
-                    for p in periods
-                }
+        with self._releasing_memtables():
+            t = self.con.table("psa_ims").semi_join(
+                self._records(**filters).select("record_int_id"), "record_int_id"
             )
-        return (
-            t.select(record_int_id=t.record_int_id, **cols)
-            .to_pandas()
-            .set_index("record_int_id")
-        )
+            cols = {str(p): t.pSA[int(period_index.loc[p]) - 1] for p in periods}
+            if sigma:
+                cols.update(
+                    {
+                        f"{p}_sigma": t.pSA_sigma[int(period_index.loc[p]) - 1]
+                        for p in periods
+                    }
+                )
+            return (
+                t.select(record_int_id=t.record_int_id, **cols)
+                .to_pandas()
+                .set_index("record_int_id")
+            )
 
     def get_fas(
         self,
@@ -980,21 +1208,23 @@ class IMDB:
         )
         if frequencies is None:
             frequencies = freq_index.index.tolist()
-        record_int_ids = self.get_records(**filters).index.tolist()
-        t = self.con.table("fas_ims").filter(_.record_int_id.isin(record_int_ids))
-        cols = {str(f): t.FAS[int(freq_index.loc[f]) - 1] for f in frequencies}
-        if sigma:
-            cols.update(
-                {
-                    f"{f}_sigma": t.FAS_sigma[int(freq_index.loc[f]) - 1]
-                    for f in frequencies
-                }
+        with self._releasing_memtables():
+            t = self.con.table("fas_ims").semi_join(
+                self._records(**filters).select("record_int_id"), "record_int_id"
             )
-        return (
-            t.select(record_int_id=t.record_int_id, **cols)
-            .to_pandas()
-            .set_index("record_int_id")
-        )
+            cols = {str(f): t.FAS[int(freq_index.loc[f]) - 1] for f in frequencies}
+            if sigma:
+                cols.update(
+                    {
+                        f"{f}_sigma": t.FAS_sigma[int(freq_index.loc[f]) - 1]
+                        for f in frequencies
+                    }
+                )
+            return (
+                t.select(record_int_id=t.record_int_id, **cols)
+                .to_pandas()
+                .set_index("record_int_id")
+            )
 
     def get_scalars(
         self, ims: list[str] | None = None, sigma: bool = False, **filters: Any
@@ -1004,9 +1234,13 @@ class IMDB:
         Parameters
         ----------
         ims : list of str, optional
-            Which scalar IMs to return. Defaults to all of `schema.SCALAR_IMS`.
+            Which scalar IMs to return. Defaults to every IM in
+            `schema.SCALAR_IMS` that this database has a column for (databases
+            from older schema versions lack some, e.g. `MMI`).
         sigma : bool
-            Also return each IM's ln-space total sigma, as `<IM>_sigma` columns.
+            Also return each IM's total sigma, as `<IM>_sigma` columns. These
+            are ln-space, except `MMI_sigma`, which is in intensity units
+            because MMI is modelled as normal, not lognormal.
         **filters
             Passed to `get_records` to select which records to return.
 
@@ -1015,8 +1249,14 @@ class IMDB:
         pd.DataFrame
             Indexed by `record_int_id`, one column per requested IM.
         """
-        ims = ims or list(schema.SCALAR_IMS)
+        ims = ims or [
+            im for im in schema.SCALAR_IMS if im in self._columns("scalars_ims")
+        ]
         cols = [*ims, *([f"{im}_sigma" for im in ims] if sigma else [])]
-        record_int_ids = self.get_records(**filters).index.tolist()
-        t = self.con.table("scalars_ims").filter(_.record_int_id.isin(record_int_ids))
-        return t.select("record_int_id", *cols).to_pandas().set_index("record_int_id")
+        with self._releasing_memtables():
+            t = self.con.table("scalars_ims").semi_join(
+                self._records(**filters).select("record_int_id"), "record_int_id"
+            )
+            return (
+                t.select("record_int_id", *cols).to_pandas().set_index("record_int_id")
+            )

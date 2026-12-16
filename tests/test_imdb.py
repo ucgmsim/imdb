@@ -393,8 +393,8 @@ def test_add_records_rolls_back_on_failure(db, monkeypatch):
             raise RuntimeError("boom")
         return real_insert(table, data)
 
-    real_insert = db.con.insert
-    monkeypatch.setattr(db.con, "insert", broken_insert)
+    real_insert = db._insert
+    monkeypatch.setattr(db, "_insert", broken_insert)
 
     with pytest.raises(RuntimeError, match="boom"):
         db.add_records(
@@ -671,3 +671,108 @@ def test_create_db_meta_defaults(tmp_path):
     # created_at is a timezone-aware UTC timestamp
     assert created_at.utcoffset() == datetime.timedelta(0)
     assert before <= created_at <= after
+
+
+def test_validate_detects_site_event_unknown_foreign_keys(db):
+    db.con.raw_sql(
+        "INSERT INTO site_event (site_int_id, event_int_id, rrup) "
+        "VALUES (999999, 999999, 1.0)"
+    )
+    problems = db.validate()
+    assert "site_event: 1 rows with an unknown site_int_id" in problems
+    assert "site_event: 1 rows with an unknown event_int_id" in problems
+
+
+def test_validate_detects_duplicate_site_event_key(db):
+    db.con.raw_sql(
+        "INSERT INTO site_event (site_int_id, event_int_id, rrup) "
+        "SELECT site_int_id, event_int_id, 5.0 FROM site_event LIMIT 1"
+    )
+    problems = db.validate()
+    assert "site_event: 1 duplicate (site_int_id, event_int_id) keys" in problems
+
+
+def test_validate_detects_record_event_realisation_mismatch(db):
+    db.con.raw_sql(
+        "UPDATE records SET event_int_id = ("
+        "SELECT max(event_int_id) FROM events) "
+        "WHERE record_int_id = ("
+        "SELECT min(record_int_id) FROM records r JOIN realisations rl "
+        "USING (rel_int_id) WHERE rl.event_int_id <> "
+        "(SELECT max(event_int_id) FROM events))"
+    )
+    problems = db.validate()
+    assert (
+        "records: 1 rows whose event_int_id disagrees with their realisation"
+        in problems
+    )
+
+
+def test_add_records_accepts_all_nan_gmm_key(db):
+    db.add_sites(pd.DataFrame({"site_id": ["siteD"], "lat": [-43.8], "lon": [172.9]}))
+    df = pd.DataFrame(
+        {
+            "rel_id": ["eventA_rel0"],
+            "site_id": ["siteD"],
+            "component": ["000"],
+            "kind": ["simulated"],
+            "gmm_key": [np.nan],
+            "PGA": [1.0],
+        }
+    )
+    db.add_records(df)
+
+    records = db.get_records(site_ids=["siteD"])
+    assert len(records) == 1
+    assert records["gmm_key"].isna().all()
+
+    with pytest.raises(ValueError, match="already exist"):
+        db.add_records(df)
+
+
+def _n_memtables(db):
+    return db.con.con.execute(
+        "SELECT count(*) FROM duckdb_views() "
+        "WHERE temporary AND view_name LIKE 'ibis_pandas_memtable_%'"
+    ).fetchone()[0]
+
+
+def test_writes_and_reads_release_their_memtables(db):
+    # ibis registers every inserted DataFrame and every ibis.memtable as a
+    # temporary DuckDB view it only drops at interpreter exit (issue #25).
+    before = _n_memtables(db)
+    db.add_events(pd.DataFrame({"event_id": ["eventC"]}))
+    db.add_realisations(
+        pd.DataFrame({"rel_id": ["eventC_rel0"], "event_id": ["eventC"]})
+    )
+    db.add_sites(pd.DataFrame({"site_id": ["siteD"], "lat": [-43.8], "lon": [172.0]}))
+    db.add_site_event(pd.DataFrame({"site_id": ["siteD"], "event_id": ["eventC"]}))
+    db.add_records(
+        pd.DataFrame(
+            {
+                "rel_id": "eventC_rel0",
+                "site_id": ["siteD"],
+                "component": "000",
+                "kind": "simulated",
+                "PGA": 1.0,
+            }
+        ),
+        pSA=np.ones((1, len(PERIODS))),
+        FAS=np.ones((1, len(FREQUENCIES))),
+    )
+    ids = db.get_records().index[:3].tolist()
+    db.get_records(record_int_ids=ids)
+    db.get_psa(record_int_ids=ids)
+    db.get_fas(record_int_ids=ids)
+    db.get_scalars(record_int_ids=ids)
+    db._ims_by_record("psa_ims", "pSA", np.array(ids), len(PERIODS))
+    assert _n_memtables(db) == before
+
+
+def test_releasing_memtables_keeps_callers_own(db):
+    mine = ibis.memtable({"x": [1, 2]})
+    db.con.execute(mine)
+    n = _n_memtables(db)
+    db.add_events(pd.DataFrame({"event_id": ["eventC"]}))
+    assert _n_memtables(db) == n
+    assert db.con.execute(mine)["x"].tolist() == [1, 2]
