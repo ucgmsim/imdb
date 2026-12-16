@@ -751,7 +751,7 @@ class IMDB:
         n = (
             site_event.group_by(["site_int_id", "event_int_id"])
             .aggregate(n=site_event.count())
-            .filter(lambda t: t.n > 1)
+            .filter(_.n > 1)
             .count()
             .to_pandas()
         )
