@@ -391,3 +391,29 @@ def test_merge_failure_leaves_frequency_grid(tmp_path):
             target.merge_from(update, replace=False)
 
         assert target.db_meta["n_frequencies"] == "2"
+
+
+def test_merge_rolls_back_frequency_grid_extension_on_failure(tmp_path, monkeypatch):
+    """If extending the frequency grid fails, stored FAS and the grid are untouched."""
+    with (
+        _fas_event_db(tmp_path / "target.duckdb", "ev1", [1.0, 5.0], 1.0) as target,
+        _fas_event_db(tmp_path / "wide.duckdb", "ev2", [1.0, 5.0, 10.0], 2.0) as wide,
+    ):
+        real_insert = target._insert
+
+        def broken_insert(table, data):
+            if table == "frequencies":
+                raise RuntimeError("boom")
+            return real_insert(table, data)
+
+        monkeypatch.setattr(target, "_insert", broken_insert)
+        with pytest.raises(RuntimeError, match="boom"):
+            target.merge_from(wide)
+        monkeypatch.undo()
+
+        grid = target._grid("frequencies", "freq_index", "frequency")
+        assert grid.tolist() == [1.0, 5.0]
+        assert target.db_meta["n_frequencies"] == "2"
+        assert _event_fas(target, "ev1") == pytest.approx({1.0: 1.0, 5.0: 5.0})
+        assert target.get_events().index.tolist() == ["ev1"]
+        assert target.validate() == []
