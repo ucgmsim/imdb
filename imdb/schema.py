@@ -118,7 +118,18 @@ CREATE TABLE scalars_ims (
 );
 """
 
-COMPONENTS = ("000", "090", "ver", "geom", "rotd0", "rotd50", "rotd100", "eas")
+COMPONENTS = (
+    "000",
+    "090",
+    "ver",
+    "geom",
+    "rotd0",
+    "rotd50",
+    "rotd100",
+    "rotd0_orientation",
+    "rotd100_orientation",
+    "eas",
+)
 
 SCALAR_IMS = ("PGA", "PGV", "PGD", "CAV", "AI", "Ds575", "Ds595", "MMI")
 
@@ -166,16 +177,24 @@ NOTES = {
     ),
     "component vocabulary": (
         "000, 090, ver, geom, rotd0, rotd50, rotd100, following IM_calculation, plus eas "
-        "(effective amplitude spectrum, FAS only). A database may hold any subset; "
-        "db_meta.components lists which. The writer validates against that list."
+        "(effective amplitude spectrum, FAS only) and the angles rotd0_orientation and "
+        "rotd100_orientation. A database may hold any subset; db_meta.components lists "
+        "which. The writer validates against that list."
+    ),
+    "rotd orientations are angles": (
+        "Records with component rotd0_orientation or rotd100_orientation hold the angle, in "
+        "degrees, at which rotd0 or rotd100 occurs, not an IM value, so im_units does not "
+        "apply to them. pSA and FAS have one angle per period or frequency. MMI is NULL. "
+        "Filter on component before aggregating any IM column."
     ),
     "rotd scalars are undefined": (
         "scalars_ims.CAV, AI, Ds575 and Ds595 are NULL for rotd* components. PGA, PGV, "
-        "PGD and MMI are populated for every component."
+        "PGD and MMI are populated for every component, except that MMI is NULL for the "
+        "rotd orientations."
     ),
     "units": (
         "Linear, physical units; log is a read-time transform. Every IM unit is a row in "
-        "im_units. Outside the IM tables: distances km, vs30 m/s, z1p0 and z2p5 km, depths "
+        "im_units, except that the rotd orientation components are in degrees. Outside the IM tables: distances km, vs30 m/s, z1p0 and z2p5 km, depths "
         "km, angles degrees, coordinates WGS84. Every *_sigma column/array except "
         "MMI_sigma is the exception: a ln-space (natural-log) total standard deviation, "
         "dimensionless, not the linear physical unit of its paired IM column. MMI_sigma is "
@@ -187,7 +206,7 @@ NOTES = {
         "(unit '1'), not a physical amplitude, so don't log-transform it. Following "
         "IM_calculation (v2026.11.2+), simulated MMI is computed from the same "
         "component's PGV with Worden et al. (2012), clipped to [1, 10], so it is defined "
-        "for every component, rotd* included. It is NULL where the source data has none "
+        "for every component except the rotd orientations. It is NULL where the source data has none "
         "(e.g. IMs computed before IM_calculation added MMI). MMI_sigma is in intensity "
         "units, not ln-space, because MMI is modelled as normal, not lognormal. Databases "
         "built before schema version 3 have no MMI or MMI_sigma columns."

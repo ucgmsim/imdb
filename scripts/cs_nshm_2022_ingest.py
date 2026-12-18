@@ -115,6 +115,7 @@ DEFAULT_COMPONENTS = ("geom", "rotd50")
 # Components im-calc writes for pSA, PGA, PGV and PGD, and for FAS.
 PSA_COMPONENTS = ("000", "090", "ver", "geom", "rotd0", "rotd50", "rotd100")
 FAS_COMPONENTS = ("000", "090", "ver", "geom", "eas")
+ALL_COMPONENTS = (*PSA_COMPONENTS, "eas")
 # cs_nshm_2022: every realisation's im-calc used this pSA grid, so any other
 # length means a file from a different configuration.
 N_IM_CALC_PERIODS = 111
@@ -181,9 +182,9 @@ class Content:
             raise ValueError("no components chosen")
         if len(set(self.components)) != len(self.components):
             raise ValueError(f"components listed twice: {self.components}")
-        unknown = set(self.components) - set(PSA_COMPONENTS) - set(FAS_COMPONENTS)
+        unknown = set(self.components) - set(ALL_COMPONENTS)
         if unknown:
-            raise ValueError(f"unknown components {sorted(unknown)}; choose from {schema.COMPONENTS}")
+            raise ValueError(f"unknown components {sorted(unknown)}; choose from {ALL_COMPONENTS}")
         if "eas" in self.components and not self.fas:
             raise ValueError("eas has only FAS, so it needs --fas")
         if self.fas and not self.fas_components:
@@ -2080,7 +2081,7 @@ def main() -> None:
     parser.add_argument(
         "--components",
         default=",".join(DEFAULT_COMPONENTS),
-        help=f"comma-separated, from {','.join(schema.COMPONENTS)}; eas needs --fas (default: %(default)s)",
+        help=f"comma-separated, from {','.join(ALL_COMPONENTS)}; eas needs --fas (default: %(default)s)",
     )
     parser.add_argument(
         "--psa-periods",

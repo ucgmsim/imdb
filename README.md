@@ -133,10 +133,15 @@ diagram above for space; see `imdb/schema.py` for the full DDL, including the
 - **IM coverage is row presence**: a record has at most one row in each of
   `psa_ims`, `fas_ims` and `scalars_ims`. A missing row means that IM type is not
   held for that record, not NULL.
-- **Components**: `000`, `090`, `ver`, `geom`, `rotd0`, `rotd50`, `rotd100`. A
-  database may hold any subset, listed in `db_meta.components`; the writer
-  validates against it. `scalars_ims.CAV`, `AI`, `Ds575` and `Ds595` are NULL for
-  `rotd*` components; `PGA`, `PGV`, `PGD` and `MMI` are populated for every component.
+- **Components**: `000`, `090`, `ver`, `geom`, `rotd0`, `rotd50`, `rotd100`,
+  `rotd0_orientation`, `rotd100_orientation` and `eas` (FAS only). A database may
+  hold any subset, listed in `db_meta.components`; the writer validates against it.
+  `scalars_ims.CAV`, `AI`, `Ds575` and `Ds595` are NULL for `rotd*` components;
+  `PGA`, `PGV`, `PGD` and `MMI` are populated for every component, except that
+  `MMI` is NULL for the orientations.
+- **RotD orientations**: `rotd0_orientation` and `rotd100_orientation` records hold
+  the angle in degrees at which RotD0 or RotD100 occurs, not an IM value, so
+  `im_units` does not apply to them. Filter on `component` before aggregating.
 - **Record kind**: `simulated` (physics-based simulation), `gmm` (empirical GMM
   prediction) or `observed` (recorded ground motion). `gmm_key` identifies the
   model, e.g. `"Bradley_2013"`, and is NULL unless `kind = "gmm"`.

@@ -526,6 +526,40 @@ def _set_schema_version(path, value):
     con.disconnect()
 
 
+def test_rotd_orientations_round_trip(tmp_path):
+    """Default databases hold the RotD orientations alongside the RotD values."""
+    with IMDB.create(
+        tmp_path / "orientation.duckdb", periods=PERIODS, frequencies=FREQUENCIES
+    ) as db:
+        db.add_sites(pd.DataFrame({"site_id": ["s1"], "lat": [-43.5], "lon": [172.6]}))
+        db.add_events(pd.DataFrame({"event_id": ["e1"]}))
+        db.add_realisations(pd.DataFrame({"rel_id": ["e1"], "event_id": ["e1"]}))
+        psa = np.array([np.full(len(PERIODS), 0.5), np.full(len(PERIODS), 135.0)])
+        fas = np.array(
+            [np.full(len(FREQUENCIES), 0.1), np.full(len(FREQUENCIES), 20.0)]
+        )
+        db.add_records(
+            pd.DataFrame(
+                {
+                    "rel_id": "e1",
+                    "site_id": "s1",
+                    "component": ["rotd100", "rotd100_orientation"],
+                    "kind": "simulated",
+                    "PGA": [0.3, 45.0],
+                }
+            ),
+            pSA=psa,
+            FAS=fas,
+        )
+
+        component = "rotd100_orientation"
+        assert (db.get_psa(component=component).to_numpy() == 135.0).all()
+        assert (db.get_fas(component=component).to_numpy() == 20.0).all()
+        assert db.get_scalars(component=component)["PGA"].tolist() == [45.0]
+        assert (db.get_psa(component="rotd100").to_numpy() == 0.5).all()
+        assert db.validate() == []
+
+
 def test_create_rejects_existing_path_names_the_path(tmp_path):
     path = tmp_path / "existing.duckdb"
     IMDB.create(path, periods=[]).close()
