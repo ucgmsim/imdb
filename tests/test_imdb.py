@@ -810,3 +810,34 @@ def test_releasing_memtables_keeps_callers_own(db):
     db.add_events(pd.DataFrame({"event_id": ["eventC"]}))
     assert _n_memtables(db) == n
     assert db.con.execute(mine)["x"].tolist() == [1, 2]
+
+
+def test_int_ids_start_at_zero_and_stay_contiguous_across_batches(tmp_path):
+    """Each add_* assigns contiguous int ids continuing from the current max, from 0."""
+    db = IMDB.create(tmp_path / "ids.duckdb", periods=[1.0])
+    try:
+        db.add_events(pd.DataFrame({"event_id": ["e0", "e1"]}))
+        db.add_events(pd.DataFrame({"event_id": ["e2", "e3", "e4"]}))
+        events = db.get_events()
+        assert events.loc[["e0", "e1", "e2", "e3", "e4"], "event_int_id"].tolist() == [
+            0,
+            1,
+            2,
+            3,
+            4,
+        ]
+
+        db.add_realisations(pd.DataFrame({"rel_id": ["r0"], "event_id": ["e0"]}))
+        db.add_realisations(
+            pd.DataFrame({"rel_id": ["r1", "r2"], "event_id": ["e1", "e4"]})
+        )
+        rels = db.get_realisations()
+        assert rels.loc[["r0", "r1", "r2"], "rel_int_id"].tolist() == [0, 1, 2]
+        assert rels.loc[["r0", "r1", "r2"], "event_int_id"].tolist() == [0, 1, 4]
+
+        db.add_sites(pd.DataFrame({"site_id": ["s0"], "lat": [-43.0], "lon": [172.0]}))
+        db.add_sites(pd.DataFrame({"site_id": ["s1"], "lat": [-44.0], "lon": [171.0]}))
+        sites = db.get_sites()
+        assert sites.loc[["s0", "s1"], "site_int_id"].tolist() == [0, 1]
+    finally:
+        db.close()

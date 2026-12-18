@@ -68,3 +68,38 @@ def test_match_grid_single_point_grid():
     )
 
     assert positions.tolist() == [0, 0, -1, -1]
+
+
+def test_match_grid_accepts_object_dtype_values():
+    """Values from an object-dtype array (e.g. a pandas object column) are coerced to float."""
+    values = np.array([5.0, 1.0, 3.0], dtype=object)
+    positions = _match_grid(values, np.array([1.0, 5.0]))
+
+    assert positions.tolist() == [1, 0, -1]
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        # Below the smallest point: only the smallest point is a candidate, even
+        # though the largest point is also within tolerance.
+        (1.0 - 1e-7, 0),
+        # Between two points both within tolerance: the lower match is kept
+        # rather than being overwritten by the upper one.
+        (1.0 + 1e-7, 0),
+    ],
+)
+def test_match_grid_near_duplicate_grid_points(value, expected):
+    """With two grid points closer than `FREQUENCY_RTOL`, a value matches the nearest."""
+    grid = np.array([1.0, 1.0 + 5e-7])
+    positions = _match_grid(np.array([value]), grid)
+
+    assert positions.tolist() == [expected]
+
+
+def test_match_grid_near_duplicate_grid_points_unsorted():
+    """The near-duplicate tie-break uses grid order, not sorted order."""
+    grid = np.array([1.0 + 5e-7, 1.0])
+    positions = _match_grid(np.array([1.0 - 1e-7, 1.0 + 1e-7]), grid)
+
+    assert positions.tolist() == [1, 1]
