@@ -1,5 +1,7 @@
 """Tests for `_match_grid`: locating frequencies on a grid within a relative tolerance."""
 
+from decimal import Decimal
+
 import numpy as np
 import pytest
 
@@ -103,3 +105,11 @@ def test_match_grid_near_duplicate_grid_points_unsorted():
     positions = _match_grid(np.array([1.0 - 1e-7, 1.0 + 1e-7]), grid)
 
     assert positions.tolist() == [1, 1]
+
+
+def test_match_grid_accepts_object_dtype_grid():
+    """An object-dtype grid (e.g. DECIMAL values via pandas) is coerced to float too."""
+    grid = np.array([Decimal("5.0"), Decimal("1.0"), Decimal("10.0")], dtype=object)
+    positions = _match_grid(np.array([1.0, 10.0 * (1 + 1e-7), 5.0, 3.0]), grid)
+
+    assert positions.tolist() == [1, 2, 0, -1]
