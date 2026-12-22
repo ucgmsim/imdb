@@ -841,3 +841,40 @@ def test_int_ids_start_at_zero_and_stay_contiguous_across_batches(tmp_path):
         assert sites.loc[["s0", "s1"], "site_int_id"].tolist() == [0, 1]
     finally:
         db.close()
+
+
+def test_add_events_and_realisations_replace_caller_supplied_int_ids(db, tmp_path):
+    """Rows copied from another IMDB keep their string ids but get fresh int ids.
+
+    `get_events`/`get_realisations` return the source database's integer ids;
+    feeding those rows into a different database must not reuse them, and the
+    realisation's `event_int_id` must point at the target's copy of the event.
+    """
+    target = IMDB.create(tmp_path / "copy.duckdb", periods=PERIODS)
+    try:
+        target.add_events(pd.DataFrame({"event_id": ["other"]}))
+
+        # eventB alone: it must get id 1 here, after "other", whatever its id was.
+        events = db.get_events().reset_index()
+        events = events[events["event_id"] == "eventB"]
+        events["event_int_id"] = 42  # a stale id that must be ignored
+        target.add_events(events)
+
+        got_events = target.get_events()
+        assert got_events.loc[["other", "eventB"], "event_int_id"].tolist() == [0, 1]
+        assert got_events.loc["eventB", "magnitude"] == 7.0
+
+        rels = db.get_realisations().reset_index()
+        rels = rels[rels["rel_id"].str.startswith("eventB")].copy()
+        rels["event_id"] = "eventB"
+        rels["event_int_id"] = 42
+        rels["rel_int_id"] = 42
+        target.add_realisations(rels)
+
+        got_rels = target.get_realisations().sort_values("rel_int_id")
+        assert got_rels.index.tolist() == ["eventB_rel0", "eventB_rel1"]
+        assert got_rels["rel_int_id"].tolist() == [0, 1]
+        assert got_rels["event_int_id"].tolist() == [1, 1]
+        assert target.validate() == []
+    finally:
+        target.close()
