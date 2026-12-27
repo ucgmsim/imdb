@@ -193,46 +193,58 @@ class IMDB:
 
         frequencies = frequencies or []
         db = cls(path, read_only=False).open()
-        con = db.con
-        for statement in schema.DDL.strip().split(";"):
-            if statement.strip():
-                con.raw_sql(statement)
+        try:
+            con = db.con
+            for statement in schema.DDL.strip().split(";"):
+                if statement.strip():
+                    con.raw_sql(statement)
 
-        db._insert(
-            "periods",
-            pd.DataFrame(
-                {"period_index": range(1, len(periods) + 1), "period": periods}
-            ),
-        )
-        db._insert(
-            "frequencies",
-            pd.DataFrame(
-                {"freq_index": range(1, len(frequencies) + 1), "frequency": frequencies}
-            ),
-        )
-        db._insert(
-            "im_units",
-            pd.DataFrame(
-                {"im": schema.IM_UNITS.keys(), "unit": schema.IM_UNITS.values()}
-            ),
-        )
-        db._insert(
-            "notes",
-            pd.DataFrame({"topic": schema.NOTES.keys(), "note": schema.NOTES.values()}),
-        )
+            db._insert(
+                "periods",
+                pd.DataFrame(
+                    {"period_index": range(1, len(periods) + 1), "period": periods}
+                ),
+            )
+            db._insert(
+                "frequencies",
+                pd.DataFrame(
+                    {
+                        "freq_index": range(1, len(frequencies) + 1),
+                        "frequency": frequencies,
+                    }
+                ),
+            )
+            db._insert(
+                "im_units",
+                pd.DataFrame(
+                    {"im": schema.IM_UNITS.keys(), "unit": schema.IM_UNITS.values()}
+                ),
+            )
+            db._insert(
+                "notes",
+                pd.DataFrame(
+                    {"topic": schema.NOTES.keys(), "note": schema.NOTES.values()}
+                ),
+            )
 
-        meta = {
-            **(db_meta or {}),
-            "schema_version": schema.SCHEMA_VERSION,
-            "components": ",".join(components),
-            "n_periods": str(len(periods)),
-            "n_frequencies": str(len(frequencies)),
-            "created_at": datetime.datetime.now(datetime.UTC).isoformat(),
-            "imdb_version": version("ucgmsim-imdb"),
-        }
-        db._insert(
-            "db_meta", pd.DataFrame({"key": meta.keys(), "value": meta.values()})
-        )
+            meta = {
+                **(db_meta or {}),
+                "schema_version": schema.SCHEMA_VERSION,
+                "components": ",".join(components),
+                "n_periods": str(len(periods)),
+                "n_frequencies": str(len(frequencies)),
+                "created_at": datetime.datetime.now(datetime.UTC).isoformat(),
+                "imdb_version": version("ucgmsim-imdb"),
+            }
+            db._insert(
+                "db_meta", pd.DataFrame({"key": meta.keys(), "value": meta.values()})
+            )
+        except BaseException:
+            # The existence check above means this call created the file.
+            db.close()
+            Path(path).unlink(missing_ok=True)
+            Path(f"{path}.wal").unlink(missing_ok=True)
+            raise
         return db
 
     def _next_ids(self, table: str, int_col: str, n: int) -> np.ndarray:
