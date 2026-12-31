@@ -443,7 +443,12 @@ class IMDB:
 
         if "kind" not in df:
             raise ValueError(
-                "df must have a 'kind' column ('simulated', 'gmm' or 'observed')"
+                f"df must have a 'kind' column, one of {list(schema.RECORD_KINDS)}"
+            )
+        if unknown_kinds := set(df["kind"]) - set(schema.RECORD_KINDS):
+            raise ValueError(
+                f"kinds not in the schema: {sorted(unknown_kinds)}; "
+                f"expected one of {list(schema.RECORD_KINDS)}"
             )
         if "gmm_key" not in df:
             df["gmm_key"] = None
@@ -1056,7 +1061,7 @@ class IMDB:
         component : str, optional
             Only records with this component.
         kind : str, optional
-            Only records of this kind (`"simulated"`, `"gmm"` or `"observed"`).
+            Only records of this kind (one of `schema.RECORD_KINDS`).
         gmm_key : str, optional
             Only records from this GMM.
         record_int_ids : list of int, optional

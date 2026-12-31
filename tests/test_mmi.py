@@ -95,7 +95,7 @@ def test_validate_catches_mmi_sigma_on_simulated_record(tmp_path):
 
 
 def test_schema_v2_is_read_compatible():
-    assert schema.SCHEMA_VERSION == "3"
+    assert schema.SCHEMA_VERSION not in {"1", "2"}
     assert {"1", "2"} <= schema.READ_COMPATIBLE_SCHEMA_VERSIONS
 
 

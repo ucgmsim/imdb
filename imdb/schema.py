@@ -4,12 +4,12 @@ Facts only, no logic. `DDL` is the single source of truth for the schema; nothin
 else in this library composes column lists by hand.
 """
 
-SCHEMA_VERSION = "3"
+SCHEMA_VERSION = "4"
 
 # Older `schema_version`s a database can still be opened *read-only* under,
 # besides `SCHEMA_VERSION` itself.
 # Writing (`read_only=False`) still requires an exact `SCHEMA_VERSION` match.
-READ_COMPATIBLE_SCHEMA_VERSIONS = frozenset({SCHEMA_VERSION, "2", "1"})
+READ_COMPATIBLE_SCHEMA_VERSIONS = frozenset({SCHEMA_VERSION, "3", "2", "1"})
 
 DDL = """
 CREATE TABLE db_meta  (key VARCHAR PRIMARY KEY, value VARCHAR NOT NULL);
@@ -30,7 +30,9 @@ CREATE TYPE tect_type_t AS ENUM (
     'ACTIVE_SHALLOW', 'VOLCANIC', 'SUBDUCTION_INTERFACE', 'SUBDUCTION_SLAB'
 );
 
-CREATE TYPE record_kind_t AS ENUM ('simulated', 'gmm', 'observed');
+CREATE TYPE record_kind_t AS ENUM (
+    'simulated', 'simulated_lf', 'simulated_hf', 'gmm', 'observed'
+);
 
 CREATE TABLE events (
     event_int_id INTEGER PRIMARY KEY,
@@ -131,6 +133,12 @@ COMPONENTS = (
     "eas",
 )
 
+RECORD_KINDS = ("simulated", "simulated_lf", "simulated_hf", "gmm", "observed")
+"""The values of `records.kind`, as in `record_kind_t`."""
+
+SIMULATED_KINDS = ("simulated", "simulated_lf", "simulated_hf")
+"""The kinds of simulated record: broadband, and its low- and high-frequency parts."""
+
 SCALAR_IMS = ("PGA", "PGV", "PGD", "CAV", "AI", "Ds575", "Ds595", "MMI")
 
 ROTD_UNDEFINED = frozenset({"CAV", "AI", "Ds575", "Ds595"})
@@ -157,8 +165,11 @@ NOTES = {
         "constraint; the writer is responsible for not creating duplicates."
     ),
     "record kind": (
-        "records.kind is 'simulated' (physics-based simulation), 'gmm' (empirical "
-        "ground-motion model prediction) or 'observed' (real recorded ground motion). "
+        "records.kind is 'simulated' (physics-based simulation, the broadband motion "
+        "for a hybrid simulation), 'simulated_lf' or 'simulated_hf' (the low-frequency "
+        "deterministic or high-frequency stochastic part of a hybrid simulation, before "
+        "they are combined into the broadband), 'gmm' (empirical ground-motion model "
+        "prediction) or 'observed' (real recorded ground motion). "
         "gmm_key identifies the model, e.g. 'Bradley_2013'; NULL unless kind = 'gmm', and "
         "not validated against a fixed vocabulary. A gmm/observed record still needs a "
         "rel_int_id: for a fault with no per-realisation concept, that is the event's "
@@ -199,7 +210,7 @@ NOTES = {
         "MMI_sigma is the exception: a ln-space (natural-log) total standard deviation, "
         "dimensionless, not the linear physical unit of its paired IM column. MMI_sigma is "
         "a standard deviation in intensity units (see the MMI note). Populated for "
-        "kind = 'gmm', NULL for 'simulated'/'observed'."
+        "kind = 'gmm', NULL for every other kind."
     ),
     "MMI": (
         "scalars_ims.MMI is Modified Mercalli intensity, a dimensionless intensity scale "
