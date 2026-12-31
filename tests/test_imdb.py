@@ -841,3 +841,14 @@ def test_int_ids_start_at_zero_and_stay_contiguous_across_batches(tmp_path):
         assert sites.loc[["s0", "s1"], "site_int_id"].tolist() == [0, 1]
     finally:
         db.close()
+
+
+def test_create_failure_removes_file_and_allows_retry(tmp_path):
+    path = tmp_path / "failed.duckdb"
+    with pytest.raises(Exception, match="duplicate key"):
+        IMDB.create(path, periods=[0.1, 0.1])
+    assert not path.exists()
+    assert not path.with_name(path.name + ".wal").exists()
+
+    with IMDB.create(path, periods=[0.1, 0.2]) as db:
+        assert list(db.con.table("periods").to_pandas()["period"]) == [0.1, 0.2]
