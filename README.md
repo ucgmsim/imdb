@@ -18,7 +18,7 @@ A ground motion is identified by `(rel_id, site_id, component, kind, gmm_key)`.
 Response spectra and Fourier spectra are stored as one array per record; scalar IMs
 as named columns. Every IM column has a paired `<IM>_sigma` column/array (ln-space
 total standard deviation), populated for `kind = "gmm"` records and NULL for
-`"simulated"`/`"observed"`.
+every other kind.
 
 ```mermaid
 erDiagram
@@ -88,7 +88,7 @@ erDiagram
         INTEGER        rel_int_id "logical key"
         INTEGER        site_int_id "logical key"
         VARCHAR        component "logical key"
-        record_kind_t  kind "ENUM: simulated, gmm, observed. logical key"
+        record_kind_t  kind "ENUM: simulated, simulated_lf, simulated_hf, gmm, observed. logical key"
         VARCHAR        gmm_key "logical key. NULL unless kind=gmm"
     }
 
@@ -142,8 +142,13 @@ diagram above for space; see `imdb/schema.py` for the full DDL, including the
 - **RotD orientations**: `rotd0_orientation` and `rotd100_orientation` records hold
   the angle in degrees at which RotD0 or RotD100 occurs, not an IM value, so
   `im_units` does not apply to them. Filter on `component` before aggregating.
-- **Record kind**: `simulated` (physics-based simulation), `gmm` (empirical GMM
-  prediction) or `observed` (recorded ground motion). `gmm_key` identifies the
+- **Record kind**: `simulated` (physics-based simulation; for a hybrid
+  simulation, the broadband motion), `simulated_lf` and `simulated_hf` (schema
+  version 4+: the low-frequency deterministic and high-frequency stochastic parts
+  of a hybrid simulation, before they are combined into the broadband), `gmm`
+  (empirical GMM prediction) or `observed` (recorded ground motion). Filtering on
+  `kind = "simulated"` gives one simulated motion per site and component, as before
+  version 4. `gmm_key` identifies the
   model, e.g. `"Bradley_2013"`, and is NULL unless `kind = "gmm"`.
 - **Units**: linear, physical units; log is a read-time transform (`g` for pSA/PGA,
   `cm/s` for PGV, `cm` for PGD, `m/s` for CAV/AI, `s` for Ds575/Ds595, see
